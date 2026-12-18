@@ -1,5 +1,5 @@
 
-name: Deploy Java Application to Tomcat Environments
+name: CI/CD Pipeline with Tomcat
 
 on:
   push:
@@ -7,86 +7,137 @@ on:
       - dev
 
   workflow_dispatch:
-    inputs:
-      target:
-        description: Select deployment environment
-        required: true
-        type: choice
-        options:
-          - dev
-          - test
-          - pre-prod
-          - prod
 
 jobs:
-
   build:
     name: Build Java Application
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout Source Code
+      # 1. Checkout Source Code
+      - name: Checkout Source
         uses: actions/checkout@v4
 
-      - name: Setup Java
+      # 2. Setup Java 21
+      - name: Setup Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
           cache: maven
 
+      # 3. Setup Maven 3.9.16
+      - name: Setup Maven
+        uses: stCarolas/setup-maven@v5
+        with:
+          maven-version: '3.9.16'
+
+      # 4. Verify Versions
+      - name: Check Java and Maven Versions
+        run: |
+          echo "Checking Java version"
+          java -version
+
+          echo "Checking Maven version"
+          mvn -version
+
+      # 5. Build WAR File
       - name: Build WAR File
         run: mvn clean package
 
+      # 6. Verify WAR File
+      - name: Verify WAR File
+        run: |
+          ls -lh target/
+
+          WAR_FILE=$(find target -maxdepth 1 -name "*.war" -type f | head -n 1)
+
+          if [ -z "$WAR_FILE" ]; then
+            echo "WAR file not found"
+            exit 1
+          fi
+
+          echo "WAR file generated successfully"
+
+      # 7. Upload WAR Artifact
       - name: Upload WAR Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tomcat-war
-          path: target/ROOT.war
+          name: java-war
+          path: target/*.war
 
   deploy:
     name: Deploy to Tomcat
     needs: build
     runs-on: ubuntu-latest
 
-    environment:
-      name: ${{ inputs.target || 'dev' }}
-
     steps:
+      # 1. Download WAR Artifact
       - name: Download WAR Artifact
         uses: actions/download-artifact@v4
         with:
-          name: tomcat-war
-          path: dist
+          name: java-war
+          path: deploy
 
-      - name: Setup SSH
+      # 2. Setup SSH Agent
+      - name: Setup SSH Agent
         uses: webfactory/ssh-agent@v0.9.0
         with:
           ssh-private-key: ${{ secrets.TOMCAT_SSH_KEY }}
 
-      - name: Configure Known Hosts
+      # 3. Configure SSH
+      - name: Configure SSH
+        env:
+          TOMCAT_KNOWN_HOSTS: ${{ secrets.TOMCAT_KNOWN_HOSTS }}
         run: |
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
-          echo "${{ secrets.TOMCAT_KNOWN_HOSTS }}" >> ~/.ssh/known_hosts
+          printf '%s\n' "$TOMCAT_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
 
-      - name: Copy WAR to Tomcat Server
+      # 4. Copy WAR File
+      - name: Copy WAR File to Tomcat
+        env:
+          TOMCAT_HOST: ${{ secrets.TOMCAT_HOST }}
+          TOMCAT_USER: ${{ secrets.TOMCAT_USER }}
         run: |
-          scp -o StrictHostKeyChecking=yes \
-            dist/ROOT.war \
-            ${{ secrets.TOMCAT_USER }}@${{ secrets.TOMCAT_HOST }}:/tmp/ROOT.war
+          WAR_FILE=$(find deploy -maxdepth 1 -name "*.war" -type f | head -n 1)
 
-      - name: Deploy Application
+          test -n "$WAR_FILE"
+
+          scp -o StrictHostKeyChecking=yes \
+            "$WAR_FILE" \
+            "${TOMCAT_USER}@${TOMCAT_HOST}:/tmp/application.war"
+
+      # 5. Deploy Application
+      - name: Deploy Application on Tomcat
+        env:
+          TOMCAT_HOST: ${{ secrets.TOMCAT_HOST }}
+          TOMCAT_USER: ${{ secrets.TOMCAT_USER }}
         run: |
           ssh -o StrictHostKeyChecking=yes \
-            ${{ secrets.TOMCAT_USER }}@${{ secrets.TOMCAT_HOST }} \
-            "sudo rm -rf /opt/tomcat/webapps/ROOT &&
+            "${TOMCAT_USER}@${TOMCAT_HOST}" \
+            'set -e
+             test -d /opt/tomcat/webapps
+             id tomcat
              sudo install -o tomcat -g tomcat -m 0644 \
-             /tmp/ROOT.war /opt/tomcat/webapps/ROOT.war &&
-             rm -f /tmp/ROOT.war &&
-             sudo systemctl restart tomcat"
+               /tmp/application.war \
+               /opt/tomcat/webapps/ROOT.war
+             rm -f /tmp/application.war
+             sudo systemctl restart tomcat
+             sleep 5
+             sudo systemctl is-active --quiet tomcat'
 
-      - name: Verify Deployment
+      # 6. Verify Deployment
+      - name: Verify Tomcat Deployment
+        env:
+          TOMCAT_HOST: ${{ secrets.TOMCAT_HOST }}
+          TOMCAT_USER: ${{ secrets.TOMCAT_USER }}
         run: |
-          echo "Deployment completed for ${{ inputs.target || 'dev' }}"
+          ssh -o StrictHostKeyChecking=yes \
+            "${TOMCAT_USER}@${TOMCAT_HOST}" \
+            'sudo systemctl is-active tomcat &&
+             ls -lh /opt/tomcat/webapps/ROOT.war'
+
+      - name: Deployment Completed
+        run: echo "Application deployed successfully!"
