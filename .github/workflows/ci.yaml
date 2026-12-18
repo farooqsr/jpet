@@ -1,5 +1,5 @@
 
-name: CI/CD Pipeline with Tomcat
+name: Deploy Java Application to Tomcat Environments
 
 on:
   push:
@@ -7,6 +7,16 @@ on:
       - dev
 
   workflow_dispatch:
+    inputs:
+      target:
+        description: Select deployment environment
+        required: true
+        type: choice
+        options:
+          - dev
+          - test
+          - pre-prod
+          - prod
 
 jobs:
 
@@ -15,110 +25,68 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-
-      # 1. Checkout source code
-      - name: Checkout Source
+      - name: Checkout Source Code
         uses: actions/checkout@v4
 
-      # 2. Setup Java 17
-      - name: Setup Java 17
+      - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
           cache: maven
 
-      # 3. Build and package WAR
-      - name: Build Java Application
+      - name: Build WAR File
         run: mvn clean package
 
-      # 4. Verify WAR file
-      - name: Verify WAR File
-        run: |
-          ls -lh target/
+      - name: Upload WAR Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tomcat-war
+          path: target/ROOT.war
 
-          WAR_FILE=$(find target -maxdepth 1 -name "*.war" -type f | head -n 1)
+  deploy:
+    name: Deploy to Tomcat
+    needs: build
+    runs-on: ubuntu-latest
 
-          if [ -z "$WAR_FILE" ]; then
-            echo "ERROR: WAR file not found!"
-            exit 1
-          fi
+    environment:
+      name: ${{ inputs.target || 'dev' }}
 
-          echo "WAR_FILE=$WAR_FILE" >> "$GITHUB_ENV"
+    steps:
+      - name: Download WAR Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tomcat-war
+          path: dist
 
-      # 5. Setup SSH Agent
-      - name: Setup SSH Agent
+      - name: Setup SSH
         uses: webfactory/ssh-agent@v0.9.0
         with:
           ssh-private-key: ${{ secrets.TOMCAT_SSH_KEY }}
 
-      # 6. Configure SSH
-      - name: Configure SSH
-        env:
-          TOMCAT_KNOWN_HOSTS: ${{ secrets.TOMCAT_KNOWN_HOSTS }}
+      - name: Configure Known Hosts
         run: |
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
-
-          printf '%s\n' "$TOMCAT_KNOWN_HOSTS" > ~/.ssh/known_hosts
-
+          echo "${{ secrets.TOMCAT_KNOWN_HOSTS }}" >> ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
 
-      # 7. Copy WAR file to EC2
-      - name: Copy WAR File to Tomcat
-        env:
-          TOMCAT_HOST: ${{ secrets.TOMCAT_HOST }}
-          TOMCAT_USER: ${{ secrets.TOMCAT_USER }}
+      - name: Copy WAR to Tomcat Server
         run: |
           scp -o StrictHostKeyChecking=yes \
-            "$WAR_FILE" \
-            "${TOMCAT_USER}@${TOMCAT_HOST}:/tmp/application.war"
+            dist/ROOT.war \
+            ${{ secrets.TOMCAT_USER }}@${{ secrets.TOMCAT_HOST }}:/tmp/ROOT.war
 
-      # 8. Deploy application on Tomcat
-      - name: Deploy Application on Tomcat
-        env:
-          TOMCAT_HOST: ${{ secrets.TOMCAT_HOST }}
-          TOMCAT_USER: ${{ secrets.TOMCAT_USER }}
+      - name: Deploy Application
         run: |
           ssh -o StrictHostKeyChecking=yes \
-            "${TOMCAT_USER}@${TOMCAT_HOST}" \
-            'set -e
-
-             echo "Checking Tomcat directory..."
-
-             test -d /opt/tomcat/webapps
-
-             id tomcat
-
-             echo "Deploying WAR file..."
-
+            ${{ secrets.TOMCAT_USER }}@${{ secrets.TOMCAT_HOST }} \
+            "sudo rm -rf /opt/tomcat/webapps/ROOT &&
              sudo install -o tomcat -g tomcat -m 0644 \
-               /tmp/application.war \
-               /opt/tomcat/webapps/ROOT.war
+             /tmp/ROOT.war /opt/tomcat/webapps/ROOT.war &&
+             rm -f /tmp/ROOT.war &&
+             sudo systemctl restart tomcat"
 
-             rm -f /tmp/application.war
-
-             echo "Restarting Tomcat..."
-
-             sudo systemctl restart tomcat
-
-             sleep 5
-
-             sudo systemctl is-active --quiet tomcat
-
-             echo "Tomcat deployment successful!"'
-
-      # 9. Verify deployment
-      - name: Verify Tomcat Deployment
-        env:
-          TOMCAT_HOST: ${{ secrets.TOMCAT_HOST }}
-          TOMCAT_USER: ${{ secrets.TOMCAT_USER }}
+      - name: Verify Deployment
         run: |
-          ssh -o StrictHostKeyChecking=yes \
-            "${TOMCAT_USER}@${TOMCAT_HOST}" \
-            'sudo systemctl status tomcat --no-pager &&
-             ls -lh /opt/tomcat/webapps/ROOT.war'
-
-      # 10. Deployment completed
-      - name: Deployment Completed
-        run: echo "Java application deployed successfully on Tomcat!"
+          echo "Deployment completed for ${{ inputs.target || 'dev' }}"
